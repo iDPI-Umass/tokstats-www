@@ -1,31 +1,19 @@
+import { Ensemble, parseSecretName } from "ensemble";
 import prompts from "prompts";
-import { confidential } from "panda-confidential";
-import * as Secret from "@dashkite/dolores/secrets";
 import * as h from "./helpers.mjs";
 
-const Confidential = confidential();
-
+const secretsManager = new Ensemble.SecretsManager();
 
 const generate = async function ({ type, name, bundle }) {
   let result;
 
   switch ( type ) {
-    case "random-16":
-      return Confidential.convert({ from: "bytes", to: "base36" },
-        ( await Confidential.randomBytes( 16 ) ) );
-    case "encryption-keypair":
-      return ( await Confidential.EncryptionKeyPair.create() )
-        .to( "base64" );
-    case "signature-keypair":
-      return ( await Confidential.SignatureKeyPair.create() )
-        .to( "base64" );
     case "environment":
-      result = proces.env[ name ];
-      if ( variable == null ) {
+      result = process.env[ name ];
+      if ( result == null ) {
         throw new Error( `Secret [ ${ name } ] environment variable not set` );
-      } else {
-        return result;
       }
+      return result;
     case "prompt":
       result = await prompts({
         type: "password",
@@ -44,13 +32,12 @@ const generate = async function ({ type, name, bundle }) {
   }
 };
 
-
-// Verify that all secrets in config exist
+// Verify that all secrets in config exist.
 const check = async function ( config ) {
-  const secrets = config.secrets ?? [];
+  const configuredSecrets = config.secrets ?? [];
   const missing = [];
-  for ( const secret of config.secrets ) {
-    const exists = await Secret.hasSecret( secret.name );
+  for ( const secret of configuredSecrets ) {
+    const exists = await secretsManager.hasSecret( secret.name );
     if ( !exists ) {
       missing.push( secret.name );
     }
@@ -64,51 +51,49 @@ const check = async function ( config ) {
   }
 };
 
-const findEntry = function ( _name, secrets ) {
-  let entry;
-  const [ name, subName ] = Secret.parseSecretName( _name );
-  
+const findEntry = function ( rawName, configuredSecrets ) {
+  const [ name, subName ] = parseSecretName( rawName );
+
   if ( subName != null ) {
-    entry = secrets.find( secret => secret.name === name );
-    return entry.bundle.find( secret => secret.name === subName );
+    const entry = configuredSecrets.find( secret => secret.name === name );
+    return entry?.bundle?.find( secret => secret.name === subName );
   } else {
-    return secrets.find( secret  => secret.name === name )
+    return configuredSecrets.find( secret => secret.name === name );
   }
 };
 
 // Update a specific secret, creating if it doesn't yet exist.
 const put = async function ( config ) {
   const name = h.getFlag( "name", config );
-  const secrets = config.secrets ?? [];
-  const entry  = findEntry( name, secrets );
+  const configuredSecrets = config.secrets ?? [];
+  const entry = findEntry( name, configuredSecrets );
 
   if ( entry == null ) {
     throw new Error( `secrets: put secret failed, [ ${ name } ] is not configured.` );
   } else {
     const secret = await generate( entry );
-    await Secret.setSecret( name, secret );
+    await secretsManager.setSecret( name, secret );
   }
 };
 
 // Cycle through all secrets and update only if they do not yet exist.
 const putAll = async function ( config ) {
-  const missing = []
-  for ( const entry of config.secrets ) {
-    const exists = await Secret.hasSecret( entry.name );
+  const configuredSecrets = config.secrets ?? [];
+  const missing = [];
+  for ( const entry of configuredSecrets ) {
+    const exists = await secretsManager.hasSecret( entry.name );
     if ( exists === false ) {
       missing.push( entry );
     }
   }
 
-  if ( missing.length > 0 ) {
-    for ( const entry of missing ) {
-      try {
-        const secret = await generate( entry );
-        await Secret.setSecret( entry.name, secret );
-        console.log( `updated secret [ ${ entry.name } ]` );
-      } catch ( error ) {
-        console.error( error.message );
-      }
+  for ( const entry of missing ) {
+    try {
+      const secret = await generate( entry );
+      await secretsManager.setSecret( entry.name, secret );
+      console.log( `updated secret [ ${ entry.name } ]` );
+    } catch ( error ) {
+      console.error( error.message );
     }
   }
 };
@@ -116,16 +101,15 @@ const putAll = async function ( config ) {
 // Fetch and display a given secret from secrets' storage.
 const get = async function ( config ) {
   const name = h.getFlag( "name", config );
-  console.log(`\n${ await Secret.getSecret( name )}\n`);
+  console.log( `\n${ await secretsManager.getSecret( name ) }\n` );
 };
 
 // Remove a given secret from secrets' storage.
 const remove = async function ( config ) {
   const name = h.getFlag( "name", config );
-  await Secret.deleteSecret( name );
-  console.log(`secret: deleted secret [ ${ name } ]`);
-}
-
+  await secretsManager.deleteSecret( name );
+  console.log( `secret: deleted secret [ ${ name } ]` );
+};
 
 export {
   check,
@@ -133,4 +117,4 @@ export {
   putAll,
   get,
   remove
-}
+};

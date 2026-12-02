@@ -1,13 +1,14 @@
+import FS from "node:fs/promises";
 import Path from "node:path";
+import { Ensemble } from "ensemble";
+import Handlebars from "handlebars";
 import * as Text from "@dashkite/joy/text";
 import * as Type from "@dashkite/joy/type";
-import * as Route53 from "@dashkite/dolores/route53";
-import * as CF from "@dashkite/dolores/stack";
-import * as Distro from "@dashkite/dolores/cloudfront";
-import _Templates from "@dashkite/template";
-import {log, logError} from '../helpers.mjs';
-const Templates = _Templates.default;
+import { log } from "../helpers.mjs";
 
+const cloudformation = new Ensemble.CloudFormation();
+const cloudfront = new Ensemble.CloudFront();
+const route53 = new Ensemble.Route53();
 
 const getStackName = function ( config ) {
   const namespace = config.namespace;
@@ -73,7 +74,7 @@ const getOrigins = function ( origins ) {
   }
 
   return results;
-}
+};
 
 const getCertificateAliases = function ( aliases ) {
   const result = {};
@@ -93,7 +94,7 @@ const getDNSEntries = async function ( aliases ) {
     if ( result[ tld ] == null ) {
       result[ tld ] = {
         tld: tld,
-        zone: await Route53.getHostedZoneID( tld ),
+        zone: await route53.resolveHostedZoneId({ domain: tld }),
         aliases: []
       };
     }
@@ -132,60 +133,72 @@ const getCache = function ( edge ) {
   return options;
 };
 
+const renderCloudFrontTemplate = async function ( options ) {
+  const handlebars = Handlebars.create();
+  handlebars.registerHelper({ awsCase });
+  const templatePath = Path.resolve( "tasks", "edge", "templates", "cloudfront.yaml.hbs" );
+  const source = await FS.readFile( templatePath, "utf8" );
+  const template = handlebars.compile( source );
+  return template( options );
+};
 
 const deploy = async function ( config ) {
-  const templates = Templates.create( Path.resolve( "tasks", "edge", "templates" ));
-  templates._.h.registerHelper({ awsCase });
-
-  let name, namespace, environment, edge, aliases, origins;
-
-  edge = config.edge;
-  if ( edge.name == null ) {
-    name = "edge";
-  } else {
-    name = edge.name;
-  }
-  namespace = config.namespace;
-  environment = config.environment;
-  aliases = getAliases( edge.aliases );
-  origins = getOrigins( edge.origins );
+  const edge = config.edge;
+  const name = edge.name == null ? "edge" : edge.name;
+  const namespace = config.namespace;
+  const environment = config.environment;
+  const aliases = getAliases( edge.aliases );
+  const origins = getOrigins( edge.origins );
 
   const options = {
-    name: name,
-    namespace: namespace,
-    environment: environment,
-    aliases: aliases,
+    name,
+    namespace,
+    environment,
+    aliases,
     dns: await getDNSEntries( aliases ),
     cache: getCache( edge ),
     certificate: {
       verification: edge.certificate.verification,
       aliases: getCertificateAliases( aliases )
-    }, 
-    origins: origins,
+    },
+    origins,
     description: getDescription({ namespace, environment, edge })
   };
 
-  const yaml = await templates.render( "cloudfront.yaml", options );
-  log( `starting deployment of cloudfront distribution ${namespace} ...`);
-  await CF.deployStack( getStackName(config), yaml );
-  log( `cloudfront distribution ${namespace} deployment complete!` );
+  const yaml = await renderCloudFrontTemplate( options );
+  log( `starting deployment of cloudfront distribution ${ namespace } ...` );
+  await cloudformation.deployStack({
+    name: getStackName( config ),
+    template: yaml
+  });
+  log( `cloudfront distribution ${ namespace } deployment complete!` );
 };
 
 const teardown = async function ( config ) {
-  log( `starting deployment of cloudfront distribution ${config.namespace} ...` );
+  log( `starting teardown of cloudfront distribution ${ config.namespace } ...` );
   const name = getStackName( config );
-  await CF.deleteStack( name );
-  log( `cloudfront distribution ${config.namespace} teardown complete!` );
+  await cloudformation.deleteStack( name );
+  log( `cloudfront distribution ${ config.namespace } teardown complete!` );
 };
 
-
 const invalidate = async function ( config ) {
-  for (const alias of config.edge.aliases) {
-    log( `starting cache invalidation for ${alias} ...` );
-    await Distro.invalidatePaths({
-      domain: alias,
-      paths: [ "/*" ]
-    });
+  const distributions = await cloudfront.listDistributions();
+  const invalidatedIds = new Set();
+
+  for ( const alias of getAliases( config.edge.aliases ) ) {
+    const distribution = distributions.find( item => item.aliases.includes( alias.domain ) );
+    if ( !distribution ) {
+      throw new Error( `CloudFront distribution not found for domain [ ${ alias.domain } ]` );
+    }
+
+    if ( !invalidatedIds.has( distribution.id ) ) {
+      log( `starting cache invalidation for ${ alias.domain } (${ distribution.id }) ...` );
+      await cloudfront.invalidatePaths({
+        distributionId: distribution.id,
+        paths: [ "/*" ]
+      });
+      invalidatedIds.add( distribution.id );
+    }
   }
 };
 
@@ -193,4 +206,4 @@ export {
   deploy,
   teardown,
   invalidate
-}
+};
